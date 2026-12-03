@@ -3,6 +3,7 @@ package middleware
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -144,8 +145,8 @@ func TestAuthenticate(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d", rec.Code)
 	}
-	if _, ok := UserID(nil); ok {
-		t.Fatal("nil context has user id")
+	if _, ok := UserID(context.Background()); ok {
+		t.Fatal("empty context has user id")
 	}
 	if _, ok := UserID(WithUserID(req.Context(), 0)); ok {
 		t.Fatal("zero user id must be rejected")

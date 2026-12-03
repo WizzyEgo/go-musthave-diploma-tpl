@@ -89,7 +89,7 @@ func TestRegisterAndLogin(t *testing.T) {
 
 	mock.ExpectQuery(selectUserSQL).WithArgs("alice").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "login", "password_hash"}).AddRow(int64(7), "alice", "hash"))
-	user, err := store.UserByLogin(nil, "alice")
+	user, err := store.UserByLogin(context.Background(), "alice")
 	if err != nil || user.ID != 7 || user.Login != "alice" {
 		t.Fatalf("user = %+v, err = %v", user, err)
 	}
