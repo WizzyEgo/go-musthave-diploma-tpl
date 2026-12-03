@@ -16,9 +16,6 @@ func WithUserID(ctx context.Context, userID int64) context.Context {
 
 // UserID возвращает идентификатор пользователя, которого пустила Authenticate.
 func UserID(ctx context.Context) (int64, bool) {
-	if ctx == nil {
-		return 0, false
-	}
 	id, ok := ctx.Value(userIDKey{}).(int64)
 	return id, ok && id > 0
 }
