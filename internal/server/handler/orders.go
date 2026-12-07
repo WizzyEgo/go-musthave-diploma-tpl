@@ -14,6 +14,11 @@ import (
 
 const maxOrderBody = 4096
 
+// postOrder обрабатывает POST /api/user/orders.
+// Тело — номер заказа текстом: только цифры, проверка Луна. Нужен JWT.
+// 202 — номер принят. 200 — этот пользователь уже загружал его. 400 — пустое тело.
+// 401 — нет токена. 409 — номер занят другим пользователем.
+// 422 — номер не проходит Луна или тело длиннее 4096 байт. 500 — сбой хранилища.
 func (h *handlers) postOrder(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserID(r.Context())
 	if !ok {
@@ -42,6 +47,9 @@ func (h *handlers) postOrder(w http.ResponseWriter, r *http.Request) {
 	writeInternalError(h.log, w, "add order", err)
 }
 
+// getOrders обрабатывает GET /api/user/orders.
+// Отдаёт заказы пользователя от новых к старым. Поле accrual есть только у PROCESSED с положительным начислением.
+// 200 — JSON-список. 204 — заказов нет. 401 — нет токена. 500 — сбой хранилища.
 func (h *handlers) getOrders(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserID(r.Context())
 	if !ok {

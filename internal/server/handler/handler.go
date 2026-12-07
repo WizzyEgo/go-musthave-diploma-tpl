@@ -19,8 +19,11 @@ type handlers struct {
 	tokens *auth.Manager
 }
 
-// NewRouter собирает маршруты API.
-// Регистрация и вход открыты. Остальные маршруты требуют JWT в заголовке Authorization или в cookie.
+// NewRouter собирает маршруты API. Контракт ответов описан в API.md и в комментариях к хендлерам.
+// POST /api/user/register и POST /api/user/login открыты.
+// Остальные маршруты требуют JWT в заголовке Authorization или в cookie:
+// POST и GET /api/user/orders, GET /api/user/balance,
+// POST /api/user/balance/withdraw, GET /api/user/withdrawals.
 func NewRouter(log *zap.Logger, store storage.Storage, tokens *auth.Manager) http.Handler {
 	if log == nil {
 		log = zap.NewNop()

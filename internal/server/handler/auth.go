@@ -16,6 +16,10 @@ type credentials struct {
 	Password string `json:"password"`
 }
 
+// register обрабатывает POST /api/user/register.
+// Тело — JSON с полями login и password. Логин не длиннее 255 символов, пароль не длиннее 72 байт.
+// 200 — пользователь создан и аутентифицирован: заголовок Authorization: Bearer и cookie Authorization.
+// 400 — неверное тело или слишком длинные логин или пароль. 409 — логин занят. 500 — сбой хранилища или хеширования.
 func (h *handlers) register(w http.ResponseWriter, r *http.Request) {
 	login, password, ok := readCredentials(w, r)
 	if !ok {
@@ -42,6 +46,10 @@ func (h *handlers) register(w http.ResponseWriter, r *http.Request) {
 	h.authenticate(w, userID)
 }
 
+// login обрабатывает POST /api/user/login.
+// Тело — JSON с полями login и password.
+// 200 — пара верна, токен кладётся в заголовок Authorization и в cookie. 400 — неверное тело.
+// 401 — пользователя нет или пароль не совпал. 500 — сбой хранилища.
 func (h *handlers) login(w http.ResponseWriter, r *http.Request) {
 	login, password, ok := readCredentials(w, r)
 	if !ok {
