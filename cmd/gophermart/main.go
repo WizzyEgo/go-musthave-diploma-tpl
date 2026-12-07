@@ -3,6 +3,7 @@
 //	gophermart -a localhost:8080 -d postgres://user:pass@localhost:5432/gophermart?sslmode=disable -r http://localhost:8081
 //
 // Те же параметры задаются переменными RUN_ADDRESS, DATABASE_URI и ACCRUAL_SYSTEM_ADDRESS.
+// По умолчанию сервер слушает :8080 на всех интерфейсах.
 // Переменные окружения перекрывают флаги.
 package main
 

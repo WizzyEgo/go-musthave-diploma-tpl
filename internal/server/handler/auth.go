@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -22,7 +23,11 @@ func (h *handlers) register(w http.ResponseWriter, r *http.Request) {
 	}
 	hash, err := h.tokens.Hash(password)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		if errors.Is(err, auth.ErrPassword) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writeInternalError(h.log, w, "hash password", err)
 		return
 	}
 	userID, err := h.store.Register(r.Context(), login, hash)

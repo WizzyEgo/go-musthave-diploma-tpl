@@ -14,7 +14,10 @@ import (
 
 const (
 	// DefaultAddress — адрес HTTP-сервера, если не заданы флаг -a и RUN_ADDRESS.
-	DefaultAddress = "localhost:8080"
+	// Пустой хост слушает все интерфейсы: из контейнера и из-за балансировщика
+	// запросы приходят не на loopback. Локально адрес сужается через
+	// -a localhost:8080 или RUN_ADDRESS=localhost:8080.
+	DefaultAddress = ":8080"
 )
 
 // Config — параметры запуска накопительной системы лояльности.

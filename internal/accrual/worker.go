@@ -3,11 +3,14 @@ package accrual
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
 
 	"go-loyalty-program/internal/model"
+	"go-loyalty-program/internal/retry"
 )
 
 const (
@@ -15,6 +18,8 @@ const (
 	DefaultInterval = time.Second
 	// DefaultBatch — сколько необработанных заказов берётся за один цикл.
 	DefaultBatch = 10
+	// DefaultParallel — сколько заказов одного цикла опрашиваются одновременно.
+	DefaultParallel = 5
 )
 
 // Store — часть хранилища, которая нужна фоновому расчёту начислений.
@@ -36,6 +41,7 @@ type Worker struct {
 	client   OrderClient
 	interval time.Duration
 	batch    int
+	parallel int
 }
 
 // NewWorker собирает воркер. Пустой интервал заменяется на DefaultInterval.
@@ -52,6 +58,7 @@ func NewWorker(log *zap.Logger, store Store, client OrderClient, interval time.D
 		client:   client,
 		interval: interval,
 		batch:    DefaultBatch,
+		parallel: DefaultParallel,
 	}
 }
 
@@ -74,6 +81,14 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
+// poll — состояние одного цикла опроса. Первый 429 останавливает запуск новых запросов.
+type poll struct {
+	cancel context.CancelFunc
+	stop   atomic.Bool
+	mu     sync.Mutex
+	limit  *RateLimitError
+}
+
 func (w *Worker) process(ctx context.Context) {
 	if err := ctx.Err(); err != nil {
 		return
@@ -84,28 +99,95 @@ func (w *Worker) process(ctx context.Context) {
 		return
 	}
 
+	parallel := w.parallel
+	if parallel <= 0 {
+		parallel = DefaultParallel
+	}
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	state := &poll{cancel: cancel}
+	sem := make(chan struct{}, parallel)
+	var wg sync.WaitGroup
+
+launch:
 	for _, order := range orders {
-		if err := ctx.Err(); err != nil {
+		if state.stop.Load() {
+			break
+		}
+		select {
+		case <-fetchCtx.Done():
+			break launch
+		case sem <- struct{}{}:
+		}
+		if state.stop.Load() || fetchCtx.Err() != nil {
+			<-sem
+			break
+		}
+
+		wg.Add(1)
+		number := order.Number
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			w.processOrder(ctx, fetchCtx, state, number)
+		}()
+	}
+	wg.Wait()
+
+	state.mu.Lock()
+	limit := state.limit
+	state.mu.Unlock()
+	if limit != nil {
+		w.log.Warn("accrual rate limit", zap.Duration("retry_after", limit.RetryAfter))
+		_ = w.wait(ctx, limit.RetryAfter)
+	}
+}
+
+func (w *Worker) processOrder(ctx, fetchCtx context.Context, state *poll, number string) {
+	result, err := w.fetchOrder(fetchCtx, number)
+	if err != nil {
+		var limit *RateLimitError
+		if errors.As(err, &limit) {
+			state.mu.Lock()
+			if state.limit == nil {
+				state.limit = limit
+			}
+			state.mu.Unlock()
+			state.stop.Store(true)
+			state.cancel()
 			return
 		}
-		result, err := w.client.GetOrder(ctx, order.Number)
-		if err != nil {
-			var limit *RateLimitError
-			if errors.As(err, &limit) {
-				w.log.Warn("accrual rate limit", zap.Duration("retry_after", limit.RetryAfter))
-				_ = w.wait(ctx, limit.RetryAfter)
-				return
-			}
-			if errors.Is(err, ErrNotRegistered) {
-				continue
-			}
-			w.log.Error("accrual request failed", zap.String("order", order.Number), zap.Error(err))
-			continue
+		if errors.Is(err, context.Canceled) || errors.Is(err, ErrNotRegistered) {
+			return
 		}
-		if err := w.apply(ctx, order.Number, result); err != nil {
-			w.log.Error("apply accrual", zap.String("order", order.Number), zap.Error(err))
-		}
+		w.log.Error("accrual request failed", zap.String("order", number), zap.Error(err))
+		return
 	}
+	if err := w.apply(ctx, number, result); err != nil {
+		w.log.Error("apply accrual", zap.String("order", number), zap.Error(err))
+	}
+}
+
+// fetchOrder повторяет GetOrder, пока система расчёта отвечает 5xx.
+func (w *Worker) fetchOrder(ctx context.Context, number string) (Order, error) {
+	var result Order
+	err := retry.Do(ctx, func() error {
+		order, err := w.client.GetOrder(ctx, number)
+		if err == nil {
+			result = order
+			return nil
+		}
+		var server *ServerError
+		if errors.As(err, &server) {
+			w.log.Warn("accrual server error, retrying",
+				zap.String("order", number),
+				zap.Int("status", server.Status),
+			)
+			return retry.Retriable(err)
+		}
+		return err
+	})
+	return result, err
 }
 
 func (w *Worker) apply(ctx context.Context, number string, result Order) error {

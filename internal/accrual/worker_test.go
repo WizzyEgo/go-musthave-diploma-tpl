@@ -3,6 +3,8 @@ package accrual
 import (
 	"context"
 	"errors"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 )
 
 type stubStore struct {
+	mu      sync.Mutex
 	pending []model.Order
 	applied []applied
 	err     error
@@ -33,6 +36,8 @@ func (s *stubStore) PendingOrders(context.Context, int) ([]model.Order, error) {
 }
 
 func (s *stubStore) ApplyAccrual(_ context.Context, number, status string, accrual float64, hasAccrual bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.fail[number]; err != nil {
 		return err
 	}
@@ -40,14 +45,31 @@ func (s *stubStore) ApplyAccrual(_ context.Context, number, status string, accru
 	return nil
 }
 
+func (s *stubStore) appliedCopy() []applied {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]applied, len(s.applied))
+	copy(out, s.applied)
+	return out
+}
+
 type stubClient struct {
+	mu    sync.Mutex
 	calls []string
 	fn    func(number string) (Order, error)
 }
 
 func (s *stubClient) GetOrder(_ context.Context, number string) (Order, error) {
+	s.mu.Lock()
 	s.calls = append(s.calls, number)
+	s.mu.Unlock()
 	return s.fn(number)
+}
+
+func (s *stubClient) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.calls)
 }
 
 func TestWorkerAppliesStatuses(t *testing.T) {
@@ -80,7 +102,7 @@ func TestWorkerAppliesStatuses(t *testing.T) {
 	worker := NewWorker(nil, store, client, time.Millisecond)
 	worker.process(context.Background())
 
-	if len(client.calls) != 6 {
+	if client.callCount() != 6 {
 		t.Fatalf("calls = %v", client.calls)
 	}
 	want := map[string]string{
@@ -89,10 +111,11 @@ func TestWorkerAppliesStatuses(t *testing.T) {
 		"wait": model.StatusProcessing,
 		"neg":  model.StatusProcessed,
 	}
-	if len(store.applied) != len(want) {
-		t.Fatalf("applied = %+v", store.applied)
+	applied := store.appliedCopy()
+	if len(applied) != len(want) {
+		t.Fatalf("applied = %+v", applied)
 	}
-	for _, item := range store.applied {
+	for _, item := range applied {
 		if want[item.number] != item.status {
 			t.Fatalf("status %s = %s", item.number, item.status)
 		}
@@ -103,17 +126,21 @@ func TestWorkerAppliesStatuses(t *testing.T) {
 }
 
 func TestWorkerStopsOnRateLimit(t *testing.T) {
-	store := &stubStore{pending: []model.Order{{Number: "1"}, {Number: "2"}}}
+	pending := make([]model.Order, DefaultBatch*3)
+	for i := range pending {
+		pending[i].Number = strconv.Itoa(i)
+	}
+	store := &stubStore{pending: pending}
 	client := &stubClient{fn: func(string) (Order, error) {
 		return Order{}, &RateLimitError{RetryAfter: time.Millisecond}
 	}}
 	worker := NewWorker(zap.NewNop(), store, client, 0)
-	if worker.interval != DefaultInterval {
-		t.Fatalf("interval = %s", worker.interval)
+	if worker.interval != DefaultInterval || worker.parallel != DefaultParallel {
+		t.Fatalf("interval = %s, parallel = %d", worker.interval, worker.parallel)
 	}
 	worker.process(context.Background())
-	if len(client.calls) != 1 {
-		t.Fatalf("calls = %d", len(client.calls))
+	if got := client.callCount(); got == 0 || got > worker.parallel {
+		t.Fatalf("calls = %d, parallel = %d", got, worker.parallel)
 	}
 }
 
@@ -130,8 +157,26 @@ func TestWorkerContinuesAfterErrors(t *testing.T) {
 	}}
 	worker := NewWorker(zap.NewNop(), store, client, time.Millisecond)
 	worker.process(context.Background())
-	if len(client.calls) != 2 || len(store.applied) != 0 {
-		t.Fatalf("calls = %v, applied = %+v", client.calls, store.applied)
+	if client.callCount() != 2 || len(store.appliedCopy()) != 0 {
+		t.Fatalf("calls = %v, applied = %+v", client.calls, store.appliedCopy())
+	}
+}
+
+func TestWorkerRetriesServerError(t *testing.T) {
+	store := &stubStore{pending: []model.Order{{Number: "1"}}}
+	var attempts int
+	client := &stubClient{fn: func(string) (Order, error) {
+		attempts++
+		if attempts == 1 {
+			return Order{}, &ServerError{Status: 502}
+		}
+		return Order{Status: StatusProcessed, Accrual: 3, HasAccrual: true}, nil
+	}}
+	worker := NewWorker(zap.NewNop(), store, client, time.Millisecond)
+	worker.process(context.Background())
+	applied := store.appliedCopy()
+	if attempts != 2 || len(applied) != 1 || applied[0].status != model.StatusProcessed || applied[0].accrual != 3 {
+		t.Fatalf("attempts = %d, applied = %+v", attempts, applied)
 	}
 }
 

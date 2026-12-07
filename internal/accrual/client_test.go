@@ -2,12 +2,15 @@ package accrual
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestNewClient(t *testing.T) {
@@ -64,6 +67,8 @@ func TestGetOrder(t *testing.T) {
 		case "/api/orders/empty":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"order":"empty"}`))
+		case "/api/orders/rejected":
+			w.WriteHeader(http.StatusBadRequest)
 		default:
 			w.WriteHeader(http.StatusInternalServerError)
 		}
@@ -93,23 +98,27 @@ func TestGetOrder(t *testing.T) {
 
 	_, err = client.GetOrder(context.Background(), "busy")
 	var limit *RateLimitError
-	if err == nil || !errorsAs(err, &limit) || limit.RetryAfter != 2*time.Second {
+	if err == nil || !errors.As(err, &limit) || limit.RetryAfter != 2*time.Second {
 		t.Fatalf("err = %v", err)
 	}
+	wrapped := fmt.Errorf("accrual: %w", err)
+	if !errors.As(wrapped, &limit) || limit.RetryAfter != 2*time.Second {
+		t.Fatalf("wrapped err = %v", wrapped)
+	}
 	_, err = client.GetOrder(context.Background(), "later")
-	if err == nil || !errorsAs(err, &limit) || limit.RetryAfter <= 0 {
+	if err == nil || !errors.As(err, &limit) || limit.RetryAfter <= 0 {
 		t.Fatalf("dated retry err = %v", err)
 	}
 	_, err = client.GetOrder(context.Background(), "bad-retry")
-	if err == nil || !errorsAs(err, &limit) || limit.RetryAfter != 60*time.Second {
+	if err == nil || !errors.As(err, &limit) || limit.RetryAfter != 60*time.Second {
 		t.Fatalf("bad retry err = %v", err)
 	}
 	_, err = client.GetOrder(context.Background(), "negative-retry")
-	if err == nil || !errorsAs(err, &limit) || limit.RetryAfter != 0 {
+	if err == nil || !errors.As(err, &limit) || limit.RetryAfter != 0 {
 		t.Fatalf("negative retry err = %v", err)
 	}
 	_, err = client.GetOrder(context.Background(), "past")
-	if err == nil || !errorsAs(err, &limit) || limit.RetryAfter != 0 {
+	if err == nil || !errors.As(err, &limit) || limit.RetryAfter != 0 {
 		t.Fatalf("past retry err = %v", err)
 	}
 	if _, err := client.GetOrder(context.Background(), "broken"); err == nil {
@@ -118,8 +127,14 @@ func TestGetOrder(t *testing.T) {
 	if _, err := client.GetOrder(context.Background(), "empty"); err == nil {
 		t.Fatal("empty status must fail")
 	}
-	if _, err := client.GetOrder(context.Background(), "boom"); err == nil {
-		t.Fatal("500 must fail")
+	_, err = client.GetOrder(context.Background(), "boom")
+	var server *ServerError
+	if err == nil || !errors.As(err, &server) || server.Status != http.StatusInternalServerError {
+		t.Fatalf("500 err = %v", err)
+	}
+	_, err = client.GetOrder(context.Background(), "rejected")
+	if err == nil || errors.As(err, &server) {
+		t.Fatalf("400 err = %v", err)
 	}
 
 	var nilClient *Client
@@ -129,16 +144,29 @@ func TestGetOrder(t *testing.T) {
 	if (&RateLimitError{}).Error() == "" || ((*RateLimitError)(nil)).Error() == "" {
 		t.Fatal("empty rate limit error text")
 	}
+	if (&ServerError{}).Error() == "" || ((*ServerError)(nil)).Error() == "" {
+		t.Fatal("empty server error text")
+	}
 }
 
-func errorsAs(err error, target **RateLimitError) bool {
-	if err == nil {
-		return false
+func TestRetryAfterWarnsWhenHeaderIsInvalid(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "soon")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	core, logs := observer.New(zap.WarnLevel)
+	client, err := NewClient(srv.URL, zap.New(core))
+	if err != nil {
+		t.Fatal(err)
 	}
-	limit, ok := err.(*RateLimitError)
-	if !ok {
-		return false
+	_, err = client.GetOrder(context.Background(), "1")
+	var limit *RateLimitError
+	if err == nil || !errors.As(err, &limit) || limit.RetryAfter != defaultRetryAfter {
+		t.Fatalf("err = %v", err)
 	}
-	*target = limit
-	return true
+	if logs.FilterMessage("cannot parse Retry-After, using default").Len() != 1 {
+		t.Fatalf("logs = %v", logs.All())
+	}
 }

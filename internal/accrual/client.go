@@ -34,6 +34,8 @@ const (
 // ErrNotRegistered — заказ ещё не зарегистрирован в системе расчёта (HTTP 204).
 var ErrNotRegistered = errors.New("order is not registered in the accrual system")
 
+const defaultRetryAfter = 60 * time.Second
+
 // RateLimitError — система расчёта вернула 429. RetryAfter берётся из заголовка Retry-After.
 type RateLimitError struct {
 	RetryAfter time.Duration
@@ -45,6 +47,19 @@ func (e *RateLimitError) Error() string {
 		return "accrual rate limit"
 	}
 	return fmt.Sprintf("accrual rate limit, retry after %s", e.RetryAfter)
+}
+
+// ServerError — система расчёта ответила 5xx. Такой ответ временный, запрос можно повторить.
+type ServerError struct {
+	Status int
+}
+
+// Error возвращает код ответа системы расчёта.
+func (e *ServerError) Error() string {
+	if e == nil {
+		return "accrual server error"
+	}
+	return fmt.Sprintf("accrual system status %d", e.Status)
 }
 
 // Order — ответ GET /api/orders/{number}.
@@ -118,10 +133,13 @@ func (c *Client) GetOrder(ctx context.Context, number string) (Order, error) {
 	case http.StatusNoContent:
 		return Order{}, ErrNotRegistered
 	case http.StatusTooManyRequests:
-		return Order{}, &RateLimitError{RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
+		return Order{}, &RateLimitError{RetryAfter: c.retryAfter(resp.Header.Get("Retry-After"))}
 	case http.StatusOK:
 		return decodeOrder(resp.Body)
 	default:
+		if resp.StatusCode >= http.StatusInternalServerError {
+			return Order{}, &ServerError{Status: resp.StatusCode}
+		}
 		return Order{}, fmt.Errorf("accrual system status %d", resp.StatusCode)
 	}
 }
@@ -146,10 +164,10 @@ func decodeOrder(body io.Reader) (Order, error) {
 	return order, nil
 }
 
-func retryAfter(header string) time.Duration {
+func (c *Client) retryAfter(header string) time.Duration {
 	header = strings.TrimSpace(header)
 	if header == "" {
-		return 60 * time.Second
+		return defaultRetryAfter
 	}
 	if seconds, err := strconv.Atoi(header); err == nil {
 		if seconds < 0 {
@@ -159,7 +177,10 @@ func retryAfter(header string) time.Duration {
 	}
 	when, err := http.ParseTime(header)
 	if err != nil {
-		return 60 * time.Second
+		if c != nil && c.log != nil {
+			c.log.Warn("cannot parse Retry-After, using default", zap.String("retry_after", header))
+		}
+		return defaultRetryAfter
 	}
 	delay := time.Until(when)
 	if delay < 0 {

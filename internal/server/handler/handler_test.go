@@ -195,6 +195,14 @@ func TestRequestValidation(t *testing.T) {
 	}
 }
 
+func TestRegisterHashFailureIsInternal(t *testing.T) {
+	router := NewRouter(zap.NewNop(), newMemStore(), nil)
+	status, _ := call(router, http.MethodPost, "/api/user/register", `{"login":"alice","password":"secret"}`, "")
+	if status != http.StatusInternalServerError {
+		t.Fatalf("status = %d", status)
+	}
+}
+
 func TestGzipRegisterAndCookie(t *testing.T) {
 	router := NewRouter(zap.NewNop(), newMemStore(), auth.NewManager(time.Hour, bcrypt.MinCost))
 	payload, err := compress.Encode([]byte(`{"login":"gzip-user","password":"secret"}`))
